@@ -278,6 +278,72 @@ func TestBadInputIsAToolError(t *testing.T) {
 	}
 }
 
+func TestAnEventIsOfferedStartedFromNowAndPolled(t *testing.T) {
+	w := newWorker(t)
+	w.github(map[string]string{"/repos/golang/go/issues": `[
+		{"number":3,"title":"a fix","user":{"login":"gopher"},"html_url":"https://github.com/golang/go/pull/3","pull_request":{}},
+		{"number":2,"title":"a bug","user":{"login":"gopher"},"html_url":"https://github.com/golang/go/issues/2","created_at":"2026-12-01T09:00:00Z"},
+		{"number":1,"title":"older","user":{"login":"gopher"},"html_url":"https://github.com/golang/go/issues/1"}
+	]`})
+	subscription := func(cursor any) map[string]any {
+		params := map[string]any{"name": "issue.opened", "arguments": map[string]any{"owner": "golang", "repo": "go"}}
+		if cursor != nil {
+			params["cursor"] = cursor
+		}
+		return map[string]any{"method": "events/poll", "params": params}
+	}
+	answers := w.session(t,
+		map[string]any{"method": "server/discover"},
+		map[string]any{"method": "events/list"},
+		subscription(nil),
+		subscription("subako.cursor.v1;quiet=0:1"),
+		subscription("subako.cursor.v1;quiet=0:2"),
+		map[string]any{"method": "tools/list"},
+	)
+	if got, _ := json.Marshal(result(t, answers[0])["capabilities"].(map[string]any)["extensions"]); string(got) != `{"io.modelcontextprotocol/events":{}}` {
+		t.Errorf("extensions = %s", got)
+	}
+	listed := result(t, answers[1])["events"].([]any)
+	if len(listed) != 1 || listed[0].(map[string]any)["name"] != "issue.opened" {
+		t.Errorf("events = %v", listed)
+	}
+	if started := result(t, answers[2]); started["cursor"] != "subako.cursor.v1;quiet=0:2" || len(started["events"].([]any)) != 0 {
+		t.Errorf("started = %v", started)
+	}
+	polled := result(t, answers[3])
+	want := []any{map[string]any{
+		"eventId":   "golang/go#2",
+		"name":      "issue.opened",
+		"timestamp": "2026-12-01T09:00:00Z",
+		"data":      map[string]any{"number": 2.0, "title": "a bug", "author": "gopher", "url": "https://github.com/golang/go/issues/2"},
+	}}
+	if !reflect.DeepEqual(polled["events"], want) || polled["cursor"] != "subako.cursor.v1;quiet=0:2" {
+		t.Errorf("polled = %v", polled)
+	}
+	if quiet := result(t, answers[4]); quiet["cursor"] != "subako.cursor.v1;quiet=1:2" || quiet["nextPollMs"] != 120_000.0 {
+		t.Errorf("quiet = %v", quiet)
+	}
+	if len(result(t, answers[5])["tools"].([]any)) != 3 {
+		t.Errorf("tools after polls = %v", answers[5])
+	}
+	if sent := w.sent[0]["url"]; sent != "https://api.github.com/repos/golang/go/issues?direction=desc&per_page=20&sort=created&state=all" {
+		t.Errorf("url = %v", sent)
+	}
+}
+
+func TestAPollOfAnEventItDoesNotOfferIsRefused(t *testing.T) {
+	w := newWorker(t)
+	answers := w.session(t,
+		map[string]any{"method": "events/poll", "params": map[string]any{"name": "issue.closed"}},
+		map[string]any{"method": "events/poll", "params": map[string]any{"name": "issue.opened", "arguments": map[string]any{"owner": 7}}},
+	)
+	for i, code := range []float64{-32023, -32602} {
+		if got := answers[i]["error"].(map[string]any)["code"]; got != code {
+			t.Errorf("answer %d: %v", i, answers[i])
+		}
+	}
+}
+
 func TestAnAvatarIsSavedToTheVolumeAndShown(t *testing.T) {
 	w := newWorker(t)
 	w.github(nil)
