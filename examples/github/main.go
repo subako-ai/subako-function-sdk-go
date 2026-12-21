@@ -1,6 +1,7 @@
 // A Subako function package that reads GitHub: a repository's stats, its open
-// issues, and an owner's avatar. Requests go through the worker, which
-// attaches a GitHub token when the agent's grant holds one.
+// issues, and an owner's avatar, and tells a session when an issue is opened.
+// Requests go through the worker, which attaches a GitHub token when the
+// agent's grant holds one.
 package main
 
 import (
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	subakofn "github.com/subako-ai/subako-function-sdk-go"
@@ -141,10 +143,83 @@ func avatar(ctx context.Context, req *mcp.CallToolRequest, in AvatarInput) (*mcp
 	return shown, saved, err
 }
 
+// IssueOpened is what issue.opened reports.
+type IssueOpened struct {
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	Author string `json:"author"`
+	URL    string `json:"url"`
+}
+
+type openedIssue struct {
+	IssueOpened
+	CreatedAt string
+}
+
+// newestIssues is the 20 issues most recently opened, newest first, without
+// pull requests.
+func newestIssues(ctx context.Context, in RepoInput) ([]openedIssue, error) {
+	var listed []struct {
+		Number      int                    `json:"number"`
+		Title       string                 `json:"title"`
+		User        struct{ Login string } `json:"user"`
+		URL         string                 `json:"html_url"`
+		CreatedAt   string                 `json:"created_at"`
+		PullRequest *struct{}              `json:"pull_request"`
+	}
+	query := url.Values{"state": {"all"}, "sort": {"created"}, "direction": {"desc"}, "per_page": {"20"}}
+	path := "/repos/" + url.PathEscape(in.Owner) + "/" + url.PathEscape(in.Repo) + "/issues?" + query.Encode()
+	if err := getJSON(ctx, path, &listed); err != nil {
+		return nil, err
+	}
+	var found []openedIssue
+	for _, issue := range listed {
+		if issue.PullRequest == nil {
+			found = append(found, openedIssue{IssueOpened{issue.Number, issue.Title, issue.User.Login, issue.URL}, issue.CreatedAt})
+		}
+	}
+	return found, nil
+}
+
+// issueOpened starts a subscription at the newest issue there is, and each
+// poll reports those numbered past the cursor, oldest first.
+var issueOpened = subakofn.NewEvent("issue.opened", "A new issue is opened in a GitHub repository.",
+	func(ctx context.Context, in RepoInput) (string, error) {
+		newest, err := newestIssues(ctx, in)
+		if err != nil || len(newest) == 0 {
+			return "0", err
+		}
+		return strconv.Itoa(newest[0].Number), nil
+	},
+	func(ctx context.Context, in RepoInput, cursor string) (subakofn.Polled[IssueOpened], error) {
+		since, err := strconv.Atoi(cursor)
+		if err != nil {
+			return subakofn.Polled[IssueOpened]{}, fmt.Errorf("not a cursor this event wrote: %q", cursor)
+		}
+		newest, err := newestIssues(ctx, in)
+		if err != nil {
+			return subakofn.Polled[IssueOpened]{}, err
+		}
+		polled := subakofn.Polled[IssueOpened]{Cursor: cursor}
+		for i := len(newest) - 1; i >= 0; i-- {
+			if issue := newest[i]; issue.Number > since {
+				polled.Events = append(polled.Events, subakofn.Occurred[IssueOpened]{
+					ID:   fmt.Sprintf("%s/%s#%d", in.Owner, in.Repo, issue.Number),
+					Data: issue.IssueOpened,
+					At:   issue.CreatedAt,
+				})
+				polled.Cursor = strconv.Itoa(issue.Number)
+			}
+		}
+		return polled, nil
+	},
+	// A quiet repository is polled every 2 minutes at first, then less often, up to hourly.
+).BackingOff(subakofn.Backoff{First: 2 * time.Minute, Longest: time.Hour})
+
 func main() {
 	server := mcp.NewServer(&mcp.Implementation{Name: "github", Version: "0.1.0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "repo", Description: "A GitHub repository's description, stars, forks and open issue count."}, repo)
 	mcp.AddTool(server, &mcp.Tool{Name: "issues", Description: "A GitHub repository's open issues, newest first, optionally only those with a label."}, issues)
 	mcp.AddTool(server, &mcp.Tool{Name: "avatar", Description: "Show a GitHub user's or organization's avatar."}, avatar)
-	subakofn.Serve(server)
+	subakofn.Serve(server, issueOpened)
 }
